@@ -192,6 +192,33 @@ UPSTREAM_FAULT_MARKERS = (
 )
 
 
+def _flatten_text_only_user_content(messages):
+    """Join text-only list content on user messages into a single string, in place.
+
+    Argo's Chat-to-Responses translation (used for some models when `tools`
+    is present) requires user `content` to be a string. A list is only
+    flattened when every part is a text part, so image parts and anything
+    else Argo might accept in list form pass through unchanged.
+
+    Returns the number of messages rewritten.
+    """
+    if not isinstance(messages, list):
+        return 0
+    flattened = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if (
+            isinstance(content, list)
+            and content
+            and all(isinstance(p, dict) and p.get("type") == "text" for p in content)
+        ):
+            msg["content"] = "\n\n".join(str(p.get("text", "")) for p in content)
+            flattened += 1
+    return flattened
+
+
 def classify_upstream_error(err_msg, err_type=""):
     """Map an upstream error string to (http_status, explanation or None).
 
@@ -816,6 +843,21 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                             req_json["model"] = resolved
                             body_changed = True
                             print(f"[{method}] {label}: normalized model {orig_model!r} -> {resolved!r}")
+
+                    # Argo serves some models (GPT-6.1 Sol/Terra) by translating
+                    # /chat/completions to the Responses API whenever `tools` is
+                    # present, and that translation rejects list-valued user
+                    # content: "Chat-to-Responses translation: messages.content
+                    # for 'user' role must be a string" (HTTP 400; on a streamed
+                    # request it surfaces only as "Streaming response failed").
+                    # OpenAI-compatible clients routinely send user content as a
+                    # list of text parts, so join text-only lists into one string.
+                    # Lists with any non-text part (images) are left untouched.
+                    if not is_responses:
+                        flattened = _flatten_text_only_user_content(req_json.get("messages"))
+                        if flattened:
+                            body_changed = True
+                            print(f"[{method}] {label}: flattened {flattened} text-only user message(s) to string content")
 
                     if body_changed:
                         body = json.dumps(req_json).encode("utf-8")
