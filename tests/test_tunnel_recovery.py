@@ -330,6 +330,236 @@ def _check_tunnel_survives_ctrl_c():
     return results
 
 
+def _check_shutdown_stops_ssh():
+    """Ctrl-C while serving must not start, or leave behind, an SSH login.
+
+    Regression seen live: SIGINT during a streaming request dropped the
+    tunnel, a request thread called recover_tunnel, and its ssh (which
+    ignores SIGINT) sat at a Duo prompt after "Shim stopped.", re-prompting
+    every time the user hit Ctrl-C.
+    """
+    import threading
+    import time
+    results = []
+
+    # 1. recover_tunnel refuses once shutdown has begun.
+    calls = []
+    real_create, real_find = shim.create_tunnel, shim.find_existing_tunnel
+    shim.create_tunnel = lambda port, *a, **k: calls.append(port)
+    shim.find_existing_tunnel = lambda port, host="127.0.0.1": False
+    fake = type("S", (), {"tunnel_is_remote": False, "target_port": 1,
+                          "_tunnel_lock": threading.Lock()})()
+    shim._SHUTTING_DOWN.set()
+    try:
+        ok = shim.ThreadedTCPServer.recover_tunnel(fake)
+    finally:
+        shim._SHUTTING_DOWN.clear()
+        shim.create_tunnel, shim.find_existing_tunnel = real_create, real_find
+    results.append(check("recover_tunnel is a no-op during shutdown",
+                         (ok, calls), (False, [])))
+
+    # 2. an ssh already mid-login (sleep stands in for a Duo prompt that
+    #    ignores SIGINT) is killed by shutdown, and nothing is recorded
+    #    against the auth lockout.
+    real_record = shim._ssh_tracker.record_failure
+    failures = []
+    shim._ssh_tracker.record_failure = lambda kind="unknown": failures.append(kind)
+    box = {}
+
+    def run():
+        try:
+            shim._spawn_ssh(shim._ignoring_terminal_signals(["sleep", "30"]), "test")
+        except Exception as e:
+            box["err"] = e
+
+    t = threading.Thread(target=run)
+    start = time.time()
+    try:
+        t.start()
+        time.sleep(0.5)
+        shim._begin_shutdown()
+        t.join(5)
+    finally:
+        shim._SHUTTING_DOWN.clear()
+        shim._ssh_tracker.record_failure = real_record
+    results.append(check("shutdown kills an in-progress ssh promptly",
+                         (not t.is_alive()) and time.time() - start < 5, True))
+    results.append(check("killed ssh raises SSHShutdownError, not SSHAuthError",
+                         type(box.get("err")).__name__, "SSHShutdownError"))
+    results.append(check("SSHShutdownError is not caught as a port conflict",
+                         issubclass(shim.SSHShutdownError, RuntimeError)
+                         and not issubclass(shim.SSHShutdownError, shim.SSHAuthError), True))
+    results.append(check("shutdown kill not recorded against the auth lockout",
+                         failures, []))
+
+    # 3. KeyboardInterrupt (Ctrl-C at the startup Duo prompt) kills ssh.
+    import subprocess
+    real_popen = subprocess.Popen
+    spawned = []
+
+    class P(real_popen):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            spawned.append(self)
+
+        def wait(self, timeout=None):
+            # Interrupt only the ssh stand-in (first spawn), not helper
+            # subprocesses such as the `ps` used to find its children.
+            if spawned and spawned[0] is self and not getattr(self, "_interrupted", False):
+                self._interrupted = True
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+
+    shim.subprocess.Popen = P
+    try:
+        try:
+            shim._spawn_ssh(shim._ignoring_terminal_signals(["sleep", "30"]), "test")
+        except KeyboardInterrupt:
+            pass
+    finally:
+        shim.subprocess.Popen = real_popen
+    results.append(check("Ctrl-C at a startup prompt leaves no orphaned ssh",
+                         bool(spawned) and spawned[0].poll() is not None, True))
+    results += _check_shutdown_kills_jump_helper()
+    results += _check_shutdown_race_and_misc()
+    return results
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:  # a zombie still answers kill(0)
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _check_shutdown_kills_jump_helper():
+    """Shutdown must kill the `ssh -J` helper too, not just the parent ssh.
+
+    A shell that backgrounds a long-lived child stands in for ssh + its
+    `ssh -W` ProxyJump helper (both ignore SIGINT, both own a Duo prompt).
+    """
+    import tempfile
+    import threading
+    import time
+    pidfile = tempfile.mktemp()
+    script = f'sleep 60 & echo $! > {pidfile}; wait'
+    box = {}
+
+    def run():
+        try:
+            shim._spawn_ssh(shim._ignoring_terminal_signals(["/bin/sh", "-c", script]), "test")
+        except Exception as e:
+            box["err"] = e
+
+    t = threading.Thread(target=run)
+    child = None
+    try:
+        t.start()
+        for _ in range(50):
+            if os.path.exists(pidfile) and open(pidfile).read().strip():
+                break
+            time.sleep(0.1)
+        child = int(open(pidfile).read().strip())
+        alive_before = _pid_alive(child)
+        shim._begin_shutdown()
+        t.join(5)
+        time.sleep(0.3)
+        alive_after = _pid_alive(child)
+    finally:
+        shim._SHUTTING_DOWN.clear()
+        if child and _pid_alive(child):
+            os.kill(child, 9)
+        if os.path.exists(pidfile):
+            os.remove(pidfile)
+    return [check("jump-helper child alive before shutdown (test sanity)", alive_before, True),
+            check("shutdown kills the ssh -J helper child too", alive_after, False)]
+
+
+def _check_shutdown_race_and_misc():
+    """Shutdown landing between the flag check and registration; real failures kept."""
+    import subprocess
+    import threading
+    results = []
+    real_popen = subprocess.Popen
+    real_record = shim._ssh_tracker.record_failure
+    failures = []
+    shim._ssh_tracker.record_failure = lambda kind="unknown": failures.append(kind)
+
+    # Race: shutdown begins right after Popen returns, before registration.
+    class Racy(real_popen):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            shim._begin_shutdown()  # snapshots an empty _ACTIVE_SSH
+
+    shim.subprocess.Popen = Racy
+    box, proc_holder = {}, []
+    try:
+        try:
+            shim._spawn_ssh(shim._ignoring_terminal_signals(["sleep", "30"]), "test")
+        except Exception as e:
+            box["err"] = e
+    finally:
+        shim.subprocess.Popen = real_popen
+        shim._SHUTTING_DOWN.clear()
+    results.append(check("shutdown racing registration still aborts (no 30s wait)",
+                         type(box.get("err")).__name__, "SSHShutdownError"))
+
+    # A genuine failure (not killed by us) during shutdown is still recorded.
+    shim._SHUTTING_DOWN.set()
+    box = {}
+    real_check = shim._SHUTTING_DOWN.is_set
+    try:
+        # bypass the entry check: simulate shutdown starting mid-run
+        class Flag:
+            def __init__(self):
+                self.n = 0
+            def is_set(self):
+                self.n += 1
+                return self.n > 2
+            def set(self): pass
+            def clear(self): pass
+        shim._SHUTTING_DOWN, saved = Flag(), shim._SHUTTING_DOWN
+        try:
+            shim._spawn_ssh(["/bin/sh", "-c", "echo Permission denied >&2; exit 255"], "test")
+        except Exception as e:
+            box["err"] = e
+        finally:
+            shim._SHUTTING_DOWN = saved
+    finally:
+        saved.clear()
+        shim._ssh_tracker.record_failure = real_record
+    results.append(check("genuine ssh failure near shutdown is still an SSHAuthError",
+                         type(box.get("err")).__name__, "SSHAuthError"))
+    results.append(check("genuine ssh failure near shutdown counts toward lockout",
+                         len(failures), 1))
+
+    # Already-recovered tunnel is reported healthy even during shutdown.
+    real_find = shim.find_existing_tunnel
+    shim.find_existing_tunnel = lambda port, host="127.0.0.1": True
+    fake = type("S", (), {"tunnel_is_remote": False, "target_port": 1,
+                          "_tunnel_lock": threading.Lock()})()
+    shim._SHUTTING_DOWN.set()
+    try:
+        ok = shim.ThreadedTCPServer.recover_tunnel(fake)
+    finally:
+        shim._SHUTTING_DOWN.clear()
+        shim.find_existing_tunnel = real_find
+    results.append(check("recover_tunnel returns True if tunnel already healthy during shutdown",
+                         ok, True))
+
+    # Signal-handler reentrancy: lock must be reentrant.
+    with shim._ACTIVE_SSH_LOCK:
+        shim._begin_shutdown()
+    shim._SHUTTING_DOWN.clear()
+    results.append(check("_begin_shutdown does not deadlock when lock is held", True, True))
+    return results
+
+
 def main():
     results = []
     port = _free_port()
@@ -423,6 +653,7 @@ def main():
     results.extend(_check_unbounded_by_default())
     results.extend(_check_timeout_not_retried())
     results.extend(_check_tunnel_survives_ctrl_c())
+    results.extend(_check_shutdown_stops_ssh())
 
     print()
     print("{}/{} checks passed".format(sum(results), len(results)))

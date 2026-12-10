@@ -372,6 +372,16 @@ class SSHAuthError(RuntimeError):
     pass
 
 
+class SSHShutdownError(RuntimeError):
+    """Raised when an ssh login is skipped or killed because the shim is exiting.
+
+    Distinct from plain RuntimeError so the port-pair retry loops do not read it
+    as a port conflict and try another pair (another login), and so callers can
+    treat it as an expected outcome rather than a tunnel failure.
+    """
+    pass
+
+
 class SSHTimeoutError(RuntimeError):
     """Raised when an ssh client is killed for exceeding its timeout.
 
@@ -1095,11 +1105,16 @@ class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             # Re-check under lock — another thread may have already recovered
             if find_existing_tunnel(self.target_port):
                 return True
+            # Never start an SSH login (and a Duo prompt) while shutting down.
+            if _SHUTTING_DOWN.is_set():
+                return False
             print("Tunnel is dead, attempting recovery...")
             try:
                 create_tunnel(self.target_port)
                 print("Tunnel recovered successfully")
                 return True
+            except SSHShutdownError:
+                return False
             except SSHAuthError as e:
                 print(f"Tunnel recovery failed: {e}")
                 return False
@@ -1420,6 +1435,71 @@ def stop_own_shim(listen_port, host="127.0.0.1"):
     return False
 
 
+_SHUTTING_DOWN = threading.Event()
+_ACTIVE_SSH = set()
+# Reentrant: _begin_shutdown runs in a signal handler on the main thread, which
+# may already hold this lock (e.g. inside _spawn_ssh) when the signal arrives.
+_ACTIVE_SSH_LOCK = threading.RLock()
+
+
+def _descendant_pids(pid):
+    """Return all descendant pids of `pid` (children, grandchildren, ...)."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True,
+                             timeout=5).stdout
+    except Exception:
+        return []
+    kids = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and all(x.isdigit() for x in parts):
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, stack = [], [pid]
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            found.append(c)
+            stack.append(c)
+    return found
+
+
+def _kill_ssh_tree(proc):
+    """Kill an authenticating ssh and the helpers it spawned.
+
+    With -J, ssh runs the jump hop as a child `ssh -W`, which prompts for Duo
+    on /dev/tty itself and (like its parent) ignores SIGINT, so killing only
+    the parent can leave a prompt on the terminal. We do not use a new process
+    group/session: that would detach ssh from the controlling terminal and
+    break the Duo prompt. Only call this on an ssh that has not yet exited
+    successfully; a persisted master's helpers are reparented away from it.
+    """
+    proc.argo_killed = True
+    for pid in _descendant_pids(proc.pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _begin_shutdown():
+    """Stop further tunnel recovery and kill any ssh still authenticating.
+
+    The tunnel's ssh ignores SIGINT (see _ignoring_terminal_signals), so a
+    recovery ssh sitting at a Duo prompt would otherwise outlive the shim and
+    keep prompting on the terminal. Already-forked tunnels are not in
+    _ACTIVE_SSH (their parent ssh has exited), so the persisted master stays.
+    """
+    _SHUTTING_DOWN.set()
+    with _ACTIVE_SSH_LOCK:
+        procs = list(_ACTIVE_SSH)
+    for p in procs:
+        _kill_ssh_tree(p)
+
+
 def _spawn_ssh(cmd, what, timeout=None):
     """Run a forking ssh command (`ssh -N -f ...`), capturing stderr to a file.
 
@@ -1428,13 +1508,20 @@ def _spawn_ssh(cmd, what, timeout=None):
     tunnel before the parent exits. That backgrounded child inherits its parent's
     file descriptors and keeps them open for the whole session.
 
-    This is why we must NOT use stderr=subprocess.PIPE here: subprocess.run would
-    read the pipe until EOF, but the surviving tunnel child holds the pipe's
-    write-end open indefinitely, so EOF never arrives and the call hangs right
-    after a *successful* Duo auth. Capturing to a regular file avoids the pipe
-    dependency — subprocess.run waits only on the parent ssh, and any auth/
-    connection diagnostics (written by the parent before it forks) are still on
-    disk for us to classify.
+    This is why we must NOT use stderr=subprocess.PIPE here: communicating
+    would read the pipe until EOF, but the surviving tunnel child holds the
+    pipe's write-end open indefinitely, so EOF never arrives and the call hangs
+    right after a *successful* Duo auth. Capturing to a regular file avoids the
+    pipe dependency — we wait only on the parent ssh, and any auth/connection
+    diagnostics (written by the parent before it forks) are still on disk for
+    us to classify.
+
+    The ssh is a Popen registered in _ACTIVE_SSH while it runs so that
+    _begin_shutdown (SIGINT/SIGTERM while serving) can kill it and its -J
+    helper; ssh ignores SIGINT here (see _ignoring_terminal_signals), so
+    nothing else would. If shutdown has begun, raises SSHShutdownError instead
+    of starting or finishing a login. Any BaseException (e.g. KeyboardInterrupt
+    at a startup Duo prompt) also kills the ssh tree rather than orphaning it.
 
     `timeout` (default None = unbounded) bounds the whole call. It must ONLY be
     set when the command is known to be served by an existing, responsive
@@ -1462,16 +1549,38 @@ def _spawn_ssh(cmd, what, timeout=None):
     auth-type kinds count), and raise SSHAuthError with an actionable hint.
     Returns nothing on success.
     """
+    if _SHUTTING_DOWN.is_set():
+        raise SSHShutdownError(f"{what} skipped: argo-shim is shutting down")
     with tempfile.TemporaryFile(mode="w+") as errfile:
+        proc = subprocess.Popen(cmd, stderr=errfile)
+        with _ACTIVE_SSH_LOCK:
+            _ACTIVE_SSH.add(proc)
         try:
-            result = subprocess.run(cmd, stderr=errfile, timeout=timeout)
+            # Shutdown may have begun between the check above and registration,
+            # in which case _begin_shutdown never saw this proc.
+            if _SHUTTING_DOWN.is_set():
+                _kill_ssh_tree(proc)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            _kill_ssh_tree(proc)
+            proc.wait()
             _close_control_master()
             raise SSHTimeoutError(
                 f"{what} timed out after {timeout}s waiting for an existing ssh "
                 f"ControlMaster to respond (likely wedged); closed it so the next "
                 f"attempt starts a fresh session."
             )
+        except BaseException:
+            # e.g. KeyboardInterrupt at a startup Duo prompt: don't orphan ssh.
+            _kill_ssh_tree(proc)
+            proc.wait()
+            raise
+        finally:
+            with _ACTIVE_SSH_LOCK:
+                _ACTIVE_SSH.discard(proc)
+        if getattr(proc, "argo_killed", False) and proc.returncode != 0:
+            raise SSHShutdownError(f"{what} aborted: argo-shim is shutting down")
+        result = proc
         errfile.seek(0)
         stderr = errfile.read().strip()
     if result.returncode == 0:
@@ -1495,8 +1604,10 @@ def _ignoring_terminal_signals(cmd):
     closing the terminal) kills that proxy, which takes the persisted master
     down with it — so every rerun needed a fresh Duo login despite
     ControlPersist=yes. SIG_IGN survives exec, and ssh keeps an inherited
-    SIG_IGN rather than installing its own handler. Ctrl-C at the Duo prompt
-    still aborts: Python raises KeyboardInterrupt and subprocess.run kills ssh.
+    SIG_IGN rather than installing its own handler. So the shim, not the
+    terminal, must kill an ssh still at a Duo prompt: _spawn_ssh does on
+    KeyboardInterrupt (startup), and _begin_shutdown does on SIGINT/SIGTERM
+    while serving (where a recovery thread may be mid-login).
     """
     return ["/bin/sh", "-c", 'trap "" INT HUP; exec "$@"', "sh", *cmd]
 
@@ -2797,7 +2908,7 @@ def _run():
                 try:
                     create_tunnel(tunnel_port, bind_address="0.0.0.0")
                     break
-                except (SSHAuthError, SSHTimeoutError):
+                except (SSHAuthError, SSHTimeoutError, SSHShutdownError):
                     raise  # Never retry: a new port means a new SSH login (Duo, IP-block risk)
                 except RuntimeError:
                     if attempt + 1 >= max_retries:
@@ -2845,7 +2956,7 @@ def _run():
                     try:
                         create_tunnel(tunnel_port)
                         break
-                    except (SSHAuthError, SSHTimeoutError):
+                    except (SSHAuthError, SSHTimeoutError, SSHShutdownError):
                         raise
                     except RuntimeError:
                         if attempt + 1 >= max_retries:
@@ -2943,7 +3054,7 @@ def _run():
                 try:
                     create_tunnel(tunnel_port)
                     break
-                except (SSHAuthError, SSHTimeoutError):
+                except (SSHAuthError, SSHTimeoutError, SSHShutdownError):
                     raise  # Never retry: a new port means a new SSH login (Duo, IP-block risk)
                 except RuntimeError:
                     if attempt + 1 >= max_retries:
@@ -2996,7 +3107,7 @@ def _run():
             try:
                 create_tunnel(tunnel_port)
                 break
-            except (SSHAuthError, SSHTimeoutError):
+            except (SSHAuthError, SSHTimeoutError, SSHShutdownError):
                 raise  # Never retry: a new port means a new SSH login (Duo, IP-block risk)
             except RuntimeError:
                 if attempt + 1 >= max_retries:
@@ -3052,6 +3163,7 @@ def _run():
         def shutdown_handler(signum, frame):
             signame = signal.Signals(signum).name
             print(f"\n{signame} received, shutting down...")
+            _begin_shutdown()
             threading.Thread(target=httpd.shutdown).start()
 
         signal.signal(signal.SIGINT, shutdown_handler)
@@ -3100,6 +3212,9 @@ def main():
         if rc:
             sys.exit(rc)
     except KeyboardInterrupt:
+        print("\nInterrupted.")
+        sys.exit(130)
+    except SSHShutdownError:
         print("\nInterrupted.")
         sys.exit(130)
     except SSHAuthError as e:
