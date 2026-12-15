@@ -187,6 +187,29 @@ To use a specific model (e.g., Opus), add a `"model"` field to your settings:
 
 Without this, Claude Code defaults to Sonnet.
 
+### Using a non-default settings file
+
+If you switch between multiple Claude Code settings files or profiles instead of keeping Argo settings in `~/.claude/settings.json`, you can point `argo-shim` at an alternate file via a CLI flag or environment variable (highest precedence first):
+
+1. **`--settings <path>`** — explicit settings JSON path:
+   ```bash
+   argo-shim --settings ~/.claude-argo/settings.json
+   # then start Claude Code with the matching overlay:
+   claude --settings ~/.claude-argo/settings.json
+   ```
+   (`claude --settings <file>` layers that file on top of your normal `~/.claude` directory, keeping your memory, skills, history, and plugins intact.)
+2. **`ARGO_SHIM_CLAUDE_SETTINGS=<path>`** — environment variable equivalent of `--settings <path>`:
+   ```bash
+   ARGO_SHIM_CLAUDE_SETTINGS=~/.claude-argo/settings.json argo-shim
+   ```
+3. **`CLAUDE_CONFIG_DIR=<dir>`** — Claude Code's native config-directory variable; `argo-shim` reads/writes `$CLAUDE_CONFIG_DIR/settings.json` automatically when set (mirroring `CODEX_HOME` and `PI_CODING_AGENT_DIR`):
+   ```bash
+   CLAUDE_CONFIG_DIR=~/.claude-argo argo-shim
+   CLAUDE_CONFIG_DIR=~/.claude-argo claude
+   ```
+
+(To manage your settings file completely by hand instead, pass `--no-update-settings`.)
+
 ## OpenAI-compatible clients
 
 The shim isn't just for Claude Code — any OpenAI- or Anthropic-format client can

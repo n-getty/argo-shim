@@ -52,6 +52,36 @@ CODEX_CONFIG = os.path.join(
 CODEX_BEGIN = "# BEGIN argo-shim (managed — edits between these markers are overwritten)"
 CODEX_END = "# END argo-shim"
 LLM_ROSETTA_CONFIG = os.path.expanduser("~/.config/llm-rosetta-gateway/config.jsonc")
+DEFAULT_CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
+
+
+def resolve_claude_settings_path(cli_path=None):
+    """Resolve the Claude Code settings.json path to read/update.
+
+    Precedence (highest first):
+      1. explicit CLI `--settings <path>`
+      2. `$ARGO_SHIM_CLAUDE_SETTINGS` (for `claude --settings <path>` workflows
+         where only the settings file moves, not the whole ~/.claude dir)
+      3. `$CLAUDE_CONFIG_DIR/settings.json` (Claude Code's native config-dir
+         relocation env var, mirroring PI_CODING_AGENT_DIR and CODEX_HOME)
+      4. `~/.claude/settings.json`
+
+    STATE_PATH intentionally stays anchored to `~/.claude/argo-shim-state.json`
+    regardless of this setting so switching Claude profiles cannot bypass the
+    persistent SSH failure lockout.
+    """
+    if cli_path and cli_path.strip():
+        return os.path.expanduser(cli_path.strip())
+    env_file = os.environ.get("ARGO_SHIM_CLAUDE_SETTINGS", "").strip()
+    if env_file:
+        return os.path.expanduser(env_file)
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if env_dir:
+        return os.path.join(os.path.expanduser(env_dir), "settings.json")
+    return os.path.expanduser("~/.claude/settings.json")
+
+
+CLAUDE_SETTINGS = resolve_claude_settings_path()
 STATE_PATH = os.path.expanduser("~/.claude/argo-shim-state.json")
 ACCOUNTS_URL = "https://accounts.cels.anl.gov"
 
@@ -1335,7 +1365,8 @@ def find_own_listener_pid(port):
 def probe_shim(listen_port, auth_token, host="127.0.0.1"):
     """Probe a possibly-running shim end-to-end. Returns one of:
 
-      "healthy"      - shim answered and the upstream chain is up (HTTP < 500)
+      "healthy"      - shim answered and the upstream chain is up (HTTP < 500, != 401)
+      "unauthorized" - shim is up and requires an auth token we didn't supply (HTTP 401)
       "dead_tunnel"  - shim is up but its tunnel/upstream is down (502/503)
       "down"         - nothing is listening / no shim there
 
@@ -1355,6 +1386,8 @@ def probe_shim(listen_port, auth_token, host="127.0.0.1"):
         return "down"
     except Exception:
         return "down"
+    if resp.status == 401:
+        return "unauthorized"
     if resp.status in (502, 503):
         return "dead_tunnel"
     return "healthy"
@@ -1734,7 +1767,7 @@ def create_reverse_tunnel(remote_host, port):
     _spawn_ssh(cmd, f"Reverse SSH tunnel to {remote_host}")
 
 
-def read_existing_token():
+def read_existing_token(settings_path=None):
     """Read the auth token currently stored in settings.json, if any.
 
     Two independent guards, both needed:
@@ -1757,9 +1790,10 @@ def read_existing_token():
     Either guard failing falls through to `None`, which mints a fresh token
     and self-heals both cases.
     """
-    settings_path = os.path.expanduser("~/.claude/settings.json")
+    if settings_path is None:
+        settings_path = CLAUDE_SETTINGS
     try:
-        with open(settings_path) as f:
+        with open(settings_path, encoding="utf-8") as f:
             settings = json.load(f)
         base_url = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "")
         if not re.match(r"^http://127\.0\.0\.1:\d+/argoapi$", base_url):
@@ -1774,12 +1808,15 @@ def read_existing_token():
     return None
 
 
-def update_claude_settings(listen_port, auth_token):
-    """Update ~/.claude/settings.json with the correct ANTHROPIC_BASE_URL and auth token."""
-    settings_path = os.path.expanduser("~/.claude/settings.json")
-    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+def update_claude_settings(listen_port, auth_token, settings_path=None):
+    """Update the Claude Code settings.json file with ANTHROPIC_BASE_URL and auth token."""
+    if settings_path is None:
+        settings_path = CLAUDE_SETTINGS
+    parent = os.path.dirname(settings_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     try:
-        with open(settings_path, "r") as f:
+        with open(settings_path, "r", encoding="utf-8") as f:
             settings = json.load(f)
     except FileNotFoundError:
         settings = {
@@ -1788,7 +1825,7 @@ def update_claude_settings(listen_port, auth_token):
             }
         }
         print(f"  Creating new {settings_path}")
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
         print(f"  ⚠ Could not parse {settings_path}: {e}")
         return False
 
@@ -1813,11 +1850,14 @@ def update_claude_settings(listen_port, auth_token):
                 hosts.append(h)
         env[var] = ",".join(hosts)
 
-    with open(settings_path, "w") as f:
-        json.dump(settings, f, indent=2)
-        f.write("\n")
+    text = json.dumps(settings, indent=2) + "\n"
+    if not _write_atomic_0600(settings_path, text):
+        return False
     auth_status = "auth token set" if auth_token else "no auth"
-    print(f"  ✓ Updated settings.json (port={listen_port}, {auth_status})")
+    label = ("settings.json"
+             if os.path.abspath(settings_path) == os.path.abspath(DEFAULT_CLAUDE_SETTINGS)
+             else settings_path)
+    print(f"  ✓ Updated {label} (port={listen_port}, {auth_status})")
     return True
 
 
@@ -2263,12 +2303,14 @@ def splice_codex_block(existing, block):
 
 
 def _write_atomic_0600(path, text):
-    """Write text to path atomically, 0600 from creation. Shared by the
-    config.toml splice and the argo.config.toml full-file write below, since
-    both may hold a plaintext bearer token on a shared login node."""
+    """Write text to path atomically, 0600 from creation. Shared by client
+    config writers whose output may hold a plaintext bearer/auth token on a
+    shared login node."""
     tmp = path + ".argo-shim.tmp"
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
@@ -2765,8 +2807,12 @@ def _run():
                         help="Relay mode: create SSH tunnel locally, then reverse-forward it to "
                              "REMOTE_HOST (e.g., a UAN). Run this on your Mac so compute nodes "
                              "can reach the API via the UAN.")
+    parser.add_argument("--settings", metavar="PATH", default=None,
+                        help="Path to the Claude Code settings.json file to read/update "
+                             "(overrides $ARGO_SHIM_CLAUDE_SETTINGS and $CLAUDE_CONFIG_DIR/settings.json; "
+                             "default: ~/.claude/settings.json)")
     parser.add_argument("--no-update-settings", action="store_true",
-                        help="Don't modify ~/.claude/settings.json (useful if you manage settings separately)")
+                        help="Don't modify Claude settings.json (useful if you manage settings separately)")
     parser.add_argument("--tunnel-port", type=int, default=None,
                         help="Override the tunnel port (default: listen port - 1). Use with --tunnel "
                              "and --tunnel-host to decouple the tunnel port from the listen port, "
@@ -2807,7 +2853,7 @@ def _run():
                              "healthy SSH tunnel without re-prompting Duo; rebuilds only if it's dead.")
     args = parser.parse_args()
 
-    global REAL_HOST, SSH_JUMP_HOST, SSH_PROXY_JUMP, SSH_VERBOSITY
+    global REAL_HOST, SSH_JUMP_HOST, SSH_PROXY_JUMP, SSH_VERBOSITY, CLAUDE_SETTINGS
 
     # --status / --reset are read-only/maintenance actions: handle them first,
     # before any other setup, and exit.
@@ -2865,6 +2911,18 @@ def _run():
                          "without starting the shim, which Codex needs)")
         if args.no_update_settings:
             parser.error("--codex cannot be combined with --no-update-settings")
+
+    if args.settings:
+        if args.opencode:
+            parser.error("--settings cannot be combined with --opencode (--opencode updates "
+                         "opencode.json, not Claude settings)")
+        if args.tunnel:
+            parser.error("--settings cannot be combined with --tunnel (--tunnel exits "
+                         "without starting the shim or writing settings)")
+        if args.no_update_settings:
+            parser.error("--settings cannot be combined with --no-update-settings")
+
+    CLAUDE_SETTINGS = resolve_claude_settings_path(args.settings)
 
     if args.opencode:
         incompatible = sum(bool(x) for x in [args.tunnel, args.relay, args.direct])
@@ -2978,8 +3036,17 @@ def _run():
     # rerun after a tunnel broke, must NOT trigger a fresh SSH auth on a shared
     # login node. Ports are deterministic from the username, so a rerun targets
     # the same listen_port and we can recognize our own shim.
-    shim_status = probe_shim(listen_port, read_existing_token())
-    if shim_status in ("healthy", "dead_tunnel"):
+    #
+    # If the user is pointing at a brand-new alternate settings file (via
+    # --settings / $ARGO_SHIM_CLAUDE_SETTINGS / $CLAUDE_CONFIG_DIR) that has no
+    # token yet, fall back to the default ~/.claude/settings.json token so we
+    # can authenticate against a live shim started without --settings and sync
+    # its real token into the new file instead of writing `echo no-auth`.
+    probe_token = read_existing_token()
+    if probe_token is None and os.path.abspath(CLAUDE_SETTINGS) != os.path.abspath(DEFAULT_CLAUDE_SETTINGS):
+        probe_token = read_existing_token(DEFAULT_CLAUDE_SETTINGS)
+    shim_status = probe_shim(listen_port, probe_token)
+    if shim_status in ("healthy", "dead_tunnel", "unauthorized"):
         if args.restart:
             print(f"--restart: stopping the existing shim on port {listen_port}...")
             if not stop_own_shim(listen_port):
@@ -2993,19 +3060,26 @@ def _run():
         elif shim_status == "healthy":
             print(f"✓ argo-shim is already running and healthy on port {listen_port}. Nothing to do.")
             if not args.no_update_settings:
-                # Re-sync settings.json in case the port/token drifted, so Claude
-                # Code still points at the live shim.
-                existing_token = read_existing_token()
-                update_claude_settings(listen_port, existing_token)
-                update_llm_rosetta_settings(listen_port, existing_token)
+                # Re-sync settings.json in case the port/token drifted (or the
+                # caller passed a new --settings path), so Claude Code points
+                # at the live shim with the token that actually authenticated.
+                update_claude_settings(listen_port, probe_token)
+                update_llm_rosetta_settings(listen_port, probe_token)
                 if args.pi:
                     # No tunnel in scope on this path — ask the live shim.
-                    update_pi_settings(listen_port, existing_token)
+                    update_pi_settings(listen_port, probe_token)
                 if args.codex:
-                    update_codex_settings(listen_port, existing_token)
+                    update_codex_settings(listen_port, probe_token)
             print(f"  To force a fresh start: argo-shim --restart")
             print(f"  To stop it: kill the argo-shim process (or close its terminal).")
             return
+        elif shim_status == "unauthorized":
+            print(f"⚠ argo-shim is already running on port {listen_port}, "
+                  f"but its auth token does not match {CLAUDE_SETTINGS}.")
+            print(f"  Restart it to sync {CLAUDE_SETTINGS} with a known token:")
+            print(f"    argo-shim --restart" + (f" --settings {shlex.quote(args.settings)}" if args.settings else ""))
+            print(f"  No SSH connection was attempted, and {CLAUDE_SETTINGS} was left unchanged.")
+            return 1
         else:  # dead_tunnel
             print(f"argo-shim is already running on port {listen_port}, but its SSH tunnel is down.")
             print(f"  It will try to recover automatically on the next request.")
@@ -3127,11 +3201,12 @@ def _run():
         # Reuse the existing token across restarts by default. A fresh token
         # on every restart forces every static-config consumer of it (e.g.
         # the llm-rosetta gateway, which reads config.jsonc once at its own
-        # startup and doesn't hot-reload) to also be restarted in lockstep,
+        # startup and doesn't hot-reload, or another Claude Code profile
+        # already pointed at the shim) to also be restarted in lockstep,
         # or it silently 401s against the shim's new token. Reusing avoids
         # that class of problem entirely; --rotate-token opts back in for
         # when you actually want a fresh one (e.g. suspected leak).
-        auth_token = read_existing_token() or secrets.token_urlsafe(32)
+        auth_token = probe_token or secrets.token_urlsafe(32)
 
     if args.no_auth:
         print("⚠ Auth disabled (--no-auth): shim accepts unauthenticated requests on localhost")
