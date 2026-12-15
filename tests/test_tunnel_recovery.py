@@ -233,7 +233,7 @@ def _check_timeout_not_retried():
     shim.preflight_ssh_checks = lambda: True
     shim.probe_shim = lambda *a, **k: "down"
     shim._port_bindable = lambda *a, **k: True
-    shim.read_existing_token = lambda: None
+    shim.read_existing_token = lambda *a, **k: None
 
     devnull = open(os.devnull, "w")
     real_stdout = sys.stdout
